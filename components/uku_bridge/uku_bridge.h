@@ -27,6 +27,7 @@
 
 #include "esphome/core/component.h"
 #include "esphome/core/log.h"
+#include "esphome/core/preferences.h"
 #include <atomic>
 #include <string>
 #include <cstdint>
@@ -77,6 +78,10 @@ class UkuBridge : public Component {
   int get_temp() const { return temp_.load(); }
   int get_target() const { return target_.load(); }
   bool get_heating() const { return heating_.load(); }
+  // counts the start and stop screens the UKU has drawn; used to confirm a press
+  uint32_t get_transitions() const { return transitions_.load(); }
+  uint32_t get_payload_count() const { return st_payloads_.load(); }
+  bool turn_busy() const { return pending_clicks_.load() != 0; }
   bool get_display_active() const { return display_active_.load(); }
   bool get_link_ok() const { return link_ok_.load(); }
   std::string get_unknown_glyph();
@@ -111,6 +116,8 @@ class UkuBridge : public Component {
   void apply_glyph(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, uint32_t hash);
   void recompute_numbers();
   bool first_sighting(char font, uint8_t x, uint16_t len);
+  void mark_transition_(bool on);
+  void note_big_(int slot, uint16_t len);
 
   static uint16_t crc16(const uint8_t *d, size_t n);
   static bool is_glitch(uint8_t b);
@@ -163,6 +170,8 @@ class UkuBridge : public Component {
   std::atomic<int> temp_{-1};
   std::atomic<int> target_{-1};
   std::atomic<bool> heating_{false};
+  std::atomic<uint32_t> transitions_{0};
+  std::atomic<int64_t> last_transition_us_{0};
   std::atomic<bool> display_active_{false};
   std::atomic<bool> link_ok_{false};
   std::atomic<uint32_t> frames_{0};
@@ -186,6 +195,19 @@ class UkuBridge : public Component {
   size_t seen_n_{0};
   std::atomic<uint16_t> knob_raw_{0};
   uint16_t knob_logged_{0xFFFF};
+
+  // The encoder offset injected by remote turns is kept across restarts. Without it the
+  // UKU would see the knob jump back by that amount when the ESP32 restarts.
+  ESPPreferenceObject enc_pref_;
+  uint8_t enc_saved_{0};
+
+  // big-font (current temperature) glyph lengths in the order they were first seen,
+  // per digit position: used to complete the digit table from one heat-up
+  static constexpr size_t BIG_SEEN = 12;
+  uint16_t big_seen_[3][BIG_SEEN]{};
+  std::atomic<uint8_t> big_seen_n_[3]{};
+  uint8_t big_logged_{0};
+  uint32_t last_big_log_ms_{0};
 
   TaskHandle_t task_handle_{nullptr};
   std::atomic<bool> load_test_{false};

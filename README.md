@@ -92,3 +92,30 @@ layout suits the box better. Avoid GPIO 0, 2, 12, 15 (boot straps) and 34–39
   all-zero command = nothing to draw. Panel acks by echoing the CRC / `AA A2`.
 - screen 128×160: current temp big digits at (39,62),(67,62) 23×34; target at
   (64|81|98, 6) 17×22; full-screen repaint on start/stop.
+
+## Thermostat entity (climate)
+
+Add this to the device YAML to get a thermostat card in Home Assistant (mode Off / Heat,
+target 40–100 °C, current temperature):
+
+```yaml
+climate:
+  - platform: uku_bridge
+    name: "Sauna"
+```
+
+How it works (see `components/uku_bridge/climate/uku_control.h`):
+
+- The UKU has no on/off command; a knob press toggles. Heat and Off are therefore carried out
+  as "press, then check which screen the UKU drew" (start screen: type 02 / 1196 bytes, stop
+  screen: type 01 / 166 bytes). If the heater ended up in the opposite state, it presses again.
+- Off is pressed only while the bridge has itself seen the heater start. If it believes the
+  heater is off (for example after an ESP32 restart during a session), an Off request does
+  nothing, because a press could only switch the heater on. Use the knob in that case.
+- A Heat request gets at most 2 presses, an Off request at most 3.
+- The target is set by turning by the difference and reading the result back from the display.
+- The current temperature is shown only when all its digits are known. The log line
+  `temperature glyphs seen, in order` lists the glyph lengths per digit position in order of
+  first appearance; one heat-up is enough to complete the table in `DIGITS[]`.
+
+The control logic has a PC test: `cd tests && g++ -std=gnu++17 -I.. test_control.cpp && ./a.out`

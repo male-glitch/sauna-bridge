@@ -1,5 +1,6 @@
 #include "uku_bridge.h"
 #include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
 #include "esp_timer.h"
 #include "driver/gpio.h"
 #include <cstring>
@@ -55,6 +56,9 @@ static uint32_t fnv1a(uint32_t h, const uint8_t *d, size_t n) {
 }
 
 struct DigitEntry { char font; uint16_t len; char digit; };
+// 12.5 h without a start or stop screen: no sauna session lasts that long
+static const int64_t HEATING_STALE_US = 45000000000LL;
+
 static const DigitEntry DIGITS[] = {
     {'B', 258, '2'}, {'B', 300, '0'},
     {'S', 224, '0'}, {'S', 159, '1'}, {'S', 192, '2'}, {'S', 213, '3'}, {'S', 193, '4'},
@@ -93,6 +97,12 @@ void UkuBridge::open_side(Side &s) {
 }
 
 void UkuBridge::setup() {
+  this->enc_pref_ = global_preferences->make_preference<uint8_t>(fnv1_hash("uku_bridge_encoder_offset"));
+  uint8_t saved = 0;
+  if (this->enc_pref_.load(&saved)) {
+    this->encoder_offset_.store(saved);
+    this->enc_saved_ = saved;
+  }
   gpio_reset_pin(DEBUG_PIN);
   gpio_set_direction(DEBUG_PIN, GPIO_MODE_OUTPUT);
   gpio_set_level(DEBUG_PIN, 0);
@@ -102,7 +112,7 @@ void UkuBridge::setup() {
 }
 
 void UkuBridge::dump_config() {
-  ESP_LOGCONFIG(TAG, "UKU bridge v2.4-diag (knob ack forwarded, task activity on GPIO23): ctrl RX=%d TX=%d DE=%d | panel RX=%d TX=%d DE=%d", ctrl_.rx,
+  ESP_LOGCONFIG(TAG, "UKU bridge v2.5 (climate entity, encoder offset kept across restarts): ctrl RX=%d TX=%d DE=%d | panel RX=%d TX=%d DE=%d", ctrl_.rx,
                 ctrl_.tx, ctrl_.de, panel_.rx, panel_.tx, panel_.de);
 }
 
@@ -461,6 +471,8 @@ void UkuBridge::apply_glyph(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8
     int slot = (x == 0x27) ? 1 : (x == 0x43) ? 2 : (x == 0x0B) ? 0 : -1;
     if (slot >= 0) {
       char d = (type == 0x02) ? ' ' : lookup_digit('B', len);
+      if (type != 0x02)
+        this->note_big_(slot, len);
       if (d == '?' && !unknown_pending_.load() && first_sighting('B', x, len)) {
         snprintf(unknown_, sizeof(unknown_), "B x=%02X len=%u hash=%08X", x, len, (unsigned) hash);
         unknown_pending_.store(true);
@@ -487,11 +499,29 @@ void UkuBridge::apply_glyph(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8
   // state: type 02 / 1196 bytes right after START, type 01 / 166 bytes right after STOP.
   // Anything else (e.g. the 4772-byte HUUM logo) leaves it unchanged.
   if (x == 0 && y == 0 && w == 0x80 && h == 0xA0) {
-    if (type == 0x02 && len == 1196) heating_.store(true);
-    else if (type == 0x01 && len == 166) heating_.store(false);
+    if (type == 0x02 && len == 1196) this->mark_transition_(true);
+    else if (type == 0x01 && len == 166) this->mark_transition_(false);
+    else if (type == 0x02 && len == 4772) heating_.store(false);  // HUUM logo: the UKU has just powered up
     snprintf(screen_, sizeof(screen_), "type=%02X len=%u hash=%08X", type, len, (unsigned) hash);
     return;
   }
+}
+
+void UkuBridge::mark_transition_(bool on) {
+  this->heating_.store(on);
+  this->last_transition_us_.store(esp_timer_get_time());
+  this->transitions_.fetch_add(1);
+}
+
+void UkuBridge::note_big_(int slot, uint16_t len) {
+  uint8_t n = this->big_seen_n_[slot].load();
+  for (uint8_t i = 0; i < n; i++)
+    if (this->big_seen_[slot][i] == len)
+      return;
+  if (n >= BIG_SEEN)
+    return;
+  this->big_seen_[slot][n] = len;
+  this->big_seen_n_[slot].store(n + 1);
 }
 
 void UkuBridge::recompute_numbers() {
@@ -592,7 +622,35 @@ void UkuBridge::loop() {
     knob_logged_ = kr;
     ESP_LOGI(TAG, "knob: button=%u encoder=%u", kr >> 8, kr & 0xFF);
   }
+  if (this->heating_.load() && esp_timer_get_time() - this->last_transition_us_.load() > HEATING_STALE_US) {
+    ESP_LOGW(TAG, "no stop screen seen for 12.5 h: treating the heater as off");
+    this->heating_.store(false);
+  }
+  // keep the injected encoder offset across restarts (written once the turn has finished)
+  if (this->pending_clicks_.load() == 0) {
+    const uint8_t off = (uint8_t) this->encoder_offset_.load();
+    if (off != this->enc_saved_ && this->enc_pref_.save(&off))
+      this->enc_saved_ = off;
+  }
   uint32_t ms = millis();
+  // current-temperature glyphs in order of first appearance (tens | ones), for the digit table
+  const uint8_t big_total = this->big_seen_n_[0].load() + this->big_seen_n_[1].load() + this->big_seen_n_[2].load();
+  if (big_total != this->big_logged_ || (big_total && ms - this->last_big_log_ms_ > 300000)) {
+    this->big_logged_ = big_total;
+    this->last_big_log_ms_ = ms;
+    char line[200];
+    int o = snprintf(line, sizeof(line), "temperature glyphs seen, in order:");
+    static const char *const SLOT[3] = {" hundreds", " | tens", " | ones"};
+    for (int s = 0; s < 3; s++) {
+      const uint8_t n = this->big_seen_n_[s].load();
+      if (!n)
+        continue;
+      o += snprintf(line + o, sizeof(line) - o, "%s", SLOT[s]);
+      for (uint8_t i = 0; i < n && o < (int) sizeof(line) - 8; i++)
+        o += snprintf(line + o, sizeof(line) - o, " %u", this->big_seen_[s][i]);
+    }
+    ESP_LOGI(TAG, "%s", line);
+  }
   if (ms - last_stats_ms_ > 10000) {
     last_stats_ms_ = ms;
     ESP_LOGI(TAG, "%s", get_stats().c_str());
