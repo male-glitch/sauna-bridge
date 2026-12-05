@@ -28,6 +28,7 @@
 #include "esphome/core/component.h"
 #include "esphome/core/log.h"
 #include "esphome/core/preferences.h"
+#include "glyph.h"
 #include <atomic>
 #include <string>
 #include <cstdint>
@@ -75,7 +76,9 @@ class UkuBridge : public Component {
   bool set_target(int celsius);
 
   // ---- state (-1 / false = unknown) ----
-  int get_temp() const { return temp_.load(); }
+  // current temperature from the knob display; -1 if unknown or not redrawn for 5 minutes
+  // (the UKU stops drawing while the knob display is dark)
+  int get_temp() const;
   int get_target() const { return target_.load(); }
   bool get_heating() const { return heating_.load(); }
   // counts the start and stop screens the UKU has drawn; used to confirm a press
@@ -113,8 +116,16 @@ class UkuBridge : public Component {
   void pump_status(int64_t now);
   bool work_pending() const;
 
-  void apply_glyph(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, uint32_t hash);
-  void recompute_numbers();
+  void apply_glyph(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, uint32_t hash,
+                   const uint8_t *bmp);
+  void apply_big_(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, const uint8_t *bmp);
+  char read_big_glyph_(uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, const uint8_t *bmp, int *ink_cx);
+  void queue_dump_(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, char digit, char table,
+                   const GlyphShape *shape, const GlyphMask *mask);
+  void log_dump_();
+  bool queue_dump_ok_() const;
+  void recompute_target_();
+  void commit_temp_();
   bool first_sighting(char font, uint8_t x, uint16_t len);
   void mark_transition_(bool on);
   void note_big_(int slot, uint16_t len);
@@ -165,9 +176,10 @@ class UkuBridge : public Component {
   std::atomic<int> pending_clicks_{0};
 
   // decoded screen state
-  char big_[3]{'?', '?', '?'};
+  char big_[3]{' ', '?', '?'};  // hundreds, tens, ones; the hundreds cell is blank until drawn
   char small_[3]{'?', '?', '?'};
   std::atomic<int> temp_{-1};
+  std::atomic<int64_t> temp_us_{0};
   std::atomic<int> target_{-1};
   std::atomic<bool> heating_{false};
   std::atomic<uint32_t> transitions_{0};
@@ -208,6 +220,34 @@ class UkuBridge : public Component {
   std::atomic<uint8_t> big_seen_n_[3]{};
   uint8_t big_logged_{0};
   uint32_t last_big_log_ms_{0};
+
+  // digit bitmaps in the temperature area: captured, decoded and checked by shape (glyph.h)
+  uint8_t glyph_buf_[512];
+  bool capture_glyph_{false};
+  struct GlyphCacheEntry {
+    uint16_t len;
+    uint32_t hash;
+    char digit;
+    uint8_t ink_cx;  // ink centre, relative to the glyph's x
+  };
+  static constexpr size_t GCACHE = 24;
+  GlyphCacheEntry gcache_[GCACHE]{};
+  uint8_t gcache_n_{0}, gcache_next_{0};
+  // each new glyph is logged once as a picture, so the digit table can be checked
+  struct GlyphDump {
+    uint8_t type, x, y, w, h;
+    uint16_t len;
+    char digit, table;
+    uint8_t holes, ink_l, ink_r;
+    bool has_mask;
+    GlyphMask mask;
+  };
+  static constexpr uint8_t NDUMP = 4;
+  GlyphDump dumps_[NDUMP];
+  std::atomic<uint8_t> dump_head_{0}, dump_tail_{0};
+  int dump_row_{-1};  // picture row being logged, -1 = header next
+  uint32_t odd_seen_[16]{};
+  uint8_t odd_n_{0};
 
   TaskHandle_t task_handle_{nullptr};
   std::atomic<bool> load_test_{false};

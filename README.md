@@ -93,6 +93,28 @@ layout suits the box better. Avoid GPIO 0, 2, 12, 15 (boot straps) and 34–39
 - screen 128×160: current temp big digits at (39,62),(67,62) 23×34; target at
   (64|81|98, 6) 17×22; full-screen repaint on start/stop.
 
+## Current temperature
+
+The temperature is read from the big digits the UKU draws on the knob display. Each digit is a
+4-bit run-length bitmap (`components/uku_bridge/glyph.h`); the bridge decodes it and checks its
+shape (holes: 0 4 6 8 9; a narrow glyph is a 1) on top of a table of bitmap lengths.
+
+- The UKU redraws the digits about 20 times a second while the knob display is lit and not at all
+  while it is dark. A reading older than 5 minutes is reported as unknown.
+- The template sensor must publish NaN for unknown, otherwise Home Assistant keeps the last value:
+
+```yaml
+    lambda: |-
+      int t = id(uku).get_temp();
+      if (t < 0) return NAN;
+      return (float) t;
+```
+
+- Each new digit bitmap is logged once as a picture (`temperature glyph len=... read as '...'`),
+  so a wrong table entry is easy to spot.
+- Tests: `cd tests && g++ -std=gnu++17 -I.. test_glyph.cpp -o test_glyph && ./test_glyph`
+  (104 glyphs: ten fonts plus the real UKU glyphs; `gen_glyph_testdata.py` regenerates the data).
+
 ## Thermostat entity (climate)
 
 Add this to the device YAML to get a thermostat card in Home Assistant (mode Off / Heat,

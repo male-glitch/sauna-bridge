@@ -4,6 +4,7 @@
 #include "esp_timer.h"
 #include "driver/gpio.h"
 #include <cstring>
+#include <cstdlib>
 #include <cstdio>
 
 namespace esphome {
@@ -59,11 +60,25 @@ struct DigitEntry { char font; uint16_t len; char digit; };
 // 12.5 h without a start or stop screen: no sauna session lasts that long
 static const int64_t HEATING_STALE_US = 45000000000LL;
 
+// Big font (current temperature): 0 and 2 from the November capture; 3-9 from the order in
+// which the glyphs first appeared during the 5 Dec heat-up from 22 C. 3/4 and 8/9 could not be
+// told apart by order alone; the shape check in glyph.h settles those (and recognises 1).
 static const DigitEntry DIGITS[] = {
-    {'B', 258, '2'}, {'B', 300, '0'},
+    {'B', 300, '0'}, {'B', 258, '2'}, {'B', 295, '3'}, {'B', 274, '4'}, {'B', 286, '5'},
+    {'B', 291, '6'}, {'B', 208, '7'}, {'B', 319, '8'}, {'B', 265, '9'},
     {'S', 224, '0'}, {'S', 159, '1'}, {'S', 192, '2'}, {'S', 213, '3'}, {'S', 193, '4'},
     {'S', 182, '5'}, {'S', 211, '6'}, {'S', 157, '7'}, {'S', 234, '8'}, {'S', 204, '9'},
 };
+
+// temperature digits: three 23x34 cells
+static const int BIG_CELL_X[3] = {0x0B, 0x27, 0x43};
+static const int BIG_Y = 0x3E, BIG_W = 0x17, BIG_H = 0x22;
+static const int NARROW_PX = 15;                        // ink this narrow is a '1'
+static const int64_t TEMP_STALE_US = 300LL * 1000000;  // 5 minutes without a redraw
+
+static bool in_big_band(int x, int y, int w, int h) {
+  return y < BIG_Y + BIG_H && y + h > BIG_Y && x < BIG_CELL_X[2] + BIG_W && x + w > BIG_CELL_X[0];
+}
 
 static char lookup_digit(char font, uint16_t len) {
   for (const auto &e : DIGITS)
@@ -112,7 +127,7 @@ void UkuBridge::setup() {
 }
 
 void UkuBridge::dump_config() {
-  ESP_LOGCONFIG(TAG, "UKU bridge v2.5 (climate entity, encoder offset kept across restarts): ctrl RX=%d TX=%d DE=%d | panel RX=%d TX=%d DE=%d", ctrl_.rx,
+  ESP_LOGCONFIG(TAG, "UKU bridge v2.6 (temperature digits read from the bitmaps): ctrl RX=%d TX=%d DE=%d | panel RX=%d TX=%d DE=%d", ctrl_.rx,
                 ctrl_.tx, ctrl_.de, panel_.rx, panel_.tx, panel_.de);
 }
 
@@ -191,6 +206,7 @@ void UkuBridge::abort_payload() {
     }
   }
   skip_payload_ = false;
+  capture_glyph_ = false;
   cstate_ = CtrlState::HEADER;
   ctrl_.n = 0;
 }
@@ -229,6 +245,8 @@ void UkuBridge::feed_from_ctrl(const uint8_t *data, size_t len, int64_t now) {
         skip_payload_ = !last;
       }
       payload_hash_ = fnv1a(payload_hash_, data + i, take);
+      if (capture_glyph_)
+        memcpy(glyph_buf_ + (payload_len_ - payload_left_), data + i, take);
       payload_left_ -= take;
       i += take;
       if (payload_left_ == 0) {
@@ -276,6 +294,7 @@ void UkuBridge::on_ctrl_command(const uint8_t *c, int64_t now) {
   payload_len_ = plen;
   payload_left_ = plen;
   payload_hash_ = 2166136261u;
+  capture_glyph_ = c[0] == 0x01 && in_big_band(c[1], c[2], c[3], c[4]) && plen <= sizeof(glyph_buf_);
   cstate_ = CtrlState::PAYLOAD;
   last_draw_us_ = now;
   display_active_.store(true);
@@ -283,7 +302,9 @@ void UkuBridge::on_ctrl_command(const uint8_t *c, int64_t now) {
 
 void UkuBridge::on_ctrl_payload_done() {
   st_payloads_.fetch_add(1);
-  apply_glyph(cmd_[0], cmd_[1], cmd_[2], cmd_[3], cmd_[4], payload_len_, payload_hash_);
+  apply_glyph(cmd_[0], cmd_[1], cmd_[2], cmd_[3], cmd_[4], payload_len_, payload_hash_,
+              capture_glyph_ ? glyph_buf_ : nullptr);
+  capture_glyph_ = false;
 }
 
 void UkuBridge::pump_status(int64_t now) {
@@ -466,20 +487,10 @@ bool UkuBridge::first_sighting(char font, uint8_t x, uint16_t len) {
   return true;
 }
 
-void UkuBridge::apply_glyph(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, uint32_t hash) {
-  if (y == 0x3E && h == 0x22) {
-    int slot = (x == 0x27) ? 1 : (x == 0x43) ? 2 : (x == 0x0B) ? 0 : -1;
-    if (slot >= 0) {
-      char d = (type == 0x02) ? ' ' : lookup_digit('B', len);
-      if (type != 0x02)
-        this->note_big_(slot, len);
-      if (d == '?' && !unknown_pending_.load() && first_sighting('B', x, len)) {
-        snprintf(unknown_, sizeof(unknown_), "B x=%02X len=%u hash=%08X", x, len, (unsigned) hash);
-        unknown_pending_.store(true);
-      }
-      big_[slot] = d;
-      recompute_numbers();
-    }
+void UkuBridge::apply_glyph(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, uint32_t hash,
+                            const uint8_t *bmp) {
+  if (in_big_band(x, y, w, h) && !(x == 0 && y == 0 && w == 0x80 && h == 0xA0)) {
+    this->apply_big_(type, x, y, w, h, len, bmp);
     return;
   }
   if (y == 0x06 && h == 0x16) {
@@ -491,7 +502,7 @@ void UkuBridge::apply_glyph(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8
         unknown_pending_.store(true);
       }
       small_[slot] = d;
-      recompute_numbers();
+      recompute_target_();
     }
     return;
   }
@@ -505,6 +516,169 @@ void UkuBridge::apply_glyph(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8
     snprintf(screen_, sizeof(screen_), "type=%02X len=%u hash=%08X", type, len, (unsigned) hash);
     return;
   }
+}
+
+// What one draw in the temperature area means for the three digit cells.
+void UkuBridge::apply_big_(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, const uint8_t *bmp) {
+  bool ones = false;
+  if (type == 0x01) {
+    int ink_cx = -1;
+    const char d = this->read_big_glyph_(x, y, w, h, len, bmp, &ink_cx);
+    if (d != ' ' && ink_cx >= 0) {
+      // the digit belongs to the cell nearest to its ink
+      int cell = 0, best = 1 << 30;
+      for (int s = 0; s < 3; s++) {
+        const int dist = std::abs(ink_cx - (BIG_CELL_X[s] * 2 + BIG_W) / 2);
+        if (dist < best) {
+          best = dist;
+          cell = s;
+        }
+      }
+      this->big_[cell] = d;
+      this->note_big_(cell, len);
+      ones = cell == 2;
+      if (d == '?' && !unknown_pending_.load() && first_sighting('B', x, len)) {
+        snprintf(unknown_, sizeof(unknown_), "B x=%02X len=%u", x, len);
+        unknown_pending_.store(true);
+      }
+    } else {
+      // empty bitmap: clears the cells it covers
+      for (int s = 0; s < 3; s++)
+        if (x <= BIG_CELL_X[s] && x + w >= BIG_CELL_X[s] + BIG_W) {
+          this->big_[s] = ' ';
+          ones |= s == 2;
+        }
+    }
+  } else {
+    // a fill: blanks the cells it covers completely; a partial fill makes them unknown
+    bool odd = false;
+    for (int s = 0; s < 3; s++) {
+      const int cx = BIG_CELL_X[s];
+      if (x >= cx + BIG_W || x + w <= cx)
+        continue;
+      const bool covers = x <= cx && x + w >= cx + BIG_W && y <= BIG_Y && y + h >= BIG_Y + BIG_H;
+      this->big_[s] = covers ? ' ' : '?';
+      odd |= !covers;
+      ones |= s == 2;
+    }
+    if (odd)
+      this->queue_dump_(type, x, y, w, h, len, '?', '?', nullptr, nullptr);
+  }
+  // The UKU redraws tens then ones in every frame, so a reading is taken when the ones digit is drawn.
+  if (ones)
+    this->commit_temp_();
+}
+
+char UkuBridge::read_big_glyph_(uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, const uint8_t *bmp,
+                                int *ink_cx) {
+  const char table = (w == BIG_W && h == BIG_H) ? lookup_digit('B', len) : '?';
+  if (bmp == nullptr) {
+    *ink_cx = x + w / 2;
+    return table;
+  }
+  // the first byte changes between redraws of the same glyph; the rest identifies it
+  const uint32_t hash = fnv1a(2166136261u, bmp + 1, len - 1);
+  for (uint8_t i = 0; i < this->gcache_n_; i++)
+    if (this->gcache_[i].len == len && this->gcache_[i].hash == hash) {
+      *ink_cx = x + this->gcache_[i].ink_cx;
+      return this->gcache_[i].digit;
+    }
+  static GlyphMask mask;
+  char d;
+  uint8_t cx;
+  GlyphShape shape;
+  const bool ok = decode_glyph(bmp, len, w, h, &mask);
+  if (ok) {
+    shape = analyze_glyph(mask);
+    d = decide_digit(table, shape, NARROW_PX);
+    cx = shape.any_ink ? (uint8_t) ((shape.left + shape.right) / 2) : (uint8_t) (w / 2);
+  } else {
+    d = table;
+    cx = (uint8_t) (w / 2);
+  }
+  *ink_cx = x + cx;
+  if (!this->queue_dump_ok_())
+    return d;  // log queue full: decide again next time so the glyph still gets logged
+  this->queue_dump_(0x01, x, y, w, h, len, d, table, ok ? &shape : nullptr, ok ? &mask : nullptr);
+  GlyphCacheEntry &e = this->gcache_[this->gcache_n_ < GCACHE ? this->gcache_n_++ : this->gcache_next_++ % GCACHE];
+  e.len = len;
+  e.hash = hash;
+  e.digit = d;
+  e.ink_cx = cx;
+  return d;
+}
+
+bool UkuBridge::queue_dump_ok_() const {
+  return (uint8_t) (this->dump_head_.load() - this->dump_tail_.load()) < NDUMP;
+}
+
+void UkuBridge::queue_dump_(uint8_t type, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t len, char digit,
+                            char table, const GlyphShape *shape, const GlyphMask *mask) {
+  if (type != 0x01) {  // fills: log each kind once
+    const uint32_t key = (uint32_t) type << 24 | (uint32_t) x << 16 | (uint32_t) w << 8 | h;
+    for (uint8_t i = 0; i < this->odd_n_; i++)
+      if (this->odd_seen_[i] == key)
+        return;
+    if (this->odd_n_ >= 16)
+      return;
+    this->odd_seen_[this->odd_n_++] = key;
+  }
+  if (!this->queue_dump_ok_())
+    return;
+  const uint8_t head = this->dump_head_.load();
+  GlyphDump &g = this->dumps_[head % NDUMP];
+  g.type = type;
+  g.x = x;
+  g.y = y;
+  g.w = w;
+  g.h = h;
+  g.len = len;
+  g.digit = digit;
+  g.table = table;
+  g.holes = shape ? shape->holes : 0;
+  g.ink_l = shape ? shape->left : 0;
+  g.ink_r = shape ? shape->right : 0;
+  g.has_mask = mask != nullptr;
+  if (mask)
+    g.mask = *mask;
+  this->dump_head_.store(head + 1);
+}
+
+// Logs queued glyphs a few lines per loop, so the main loop never stalls on a 34-line picture.
+void UkuBridge::log_dump_() {
+  const uint8_t tail = this->dump_tail_.load();
+  if (tail == this->dump_head_.load())
+    return;
+  const GlyphDump &g = this->dumps_[tail % NDUMP];
+  if (this->dump_row_ < 0) {
+    if (g.type != 0x01) {
+      ESP_LOGI(TAG, "other draw in the temperature area: type %02X x=%u y=%u %ux%u len=%u", g.type, g.x, g.y, g.w,
+               g.h, g.len);
+    } else if (!g.has_mask) {
+      ESP_LOGI(TAG, "temperature glyph len=%u at x=%u y=%u %ux%u could not be decoded; read as '%c'", g.len, g.x,
+               g.y, g.w, g.h, g.digit);
+    } else {
+      ESP_LOGI(TAG, "temperature glyph len=%u at x=%u %ux%u: read as '%c' (length table '%c', %u hole%s, ink columns %u-%u)",
+               g.len, g.x, g.w, g.h, g.digit, g.table, g.holes, g.holes == 1 ? "" : "s", g.ink_l, g.ink_r);
+      this->dump_row_ = 0;
+      return;
+    }
+  } else {
+    char row[GLYPH_MAX_W + 3];
+    for (int n = 0; n < 6 && this->dump_row_ < g.mask.h; n++, this->dump_row_++) {
+      int o = 0;
+      row[o++] = '|';
+      for (int xx = 0; xx < g.mask.w; xx++)
+        row[o++] = g.mask.ink(xx, this->dump_row_) ? '#' : '.';
+      row[o++] = '|';
+      row[o] = 0;
+      ESP_LOGI(TAG, "  %s", row);
+    }
+    if (this->dump_row_ < g.mask.h)
+      return;
+  }
+  this->dump_row_ = -1;
+  this->dump_tail_.store(tail + 1);
 }
 
 void UkuBridge::mark_transition_(bool on) {
@@ -524,19 +698,43 @@ void UkuBridge::note_big_(int slot, uint16_t len) {
   this->big_seen_n_[slot].store(n + 1);
 }
 
-void UkuBridge::recompute_numbers() {
-  auto to_int = [](const char *d, int n) -> int {
-    int v = 0; bool any = false;
-    for (int i = 0; i < n; i++) {
-      if (d[i] == '?') return -1;
-      if (d[i] == ' ') continue;
-      v = v * 10 + (d[i] - '0'); any = true;
+void UkuBridge::recompute_target_() {
+  int v = 0;
+  bool any = false;
+  for (char d : this->small_) {
+    if (d == '?') {
+      this->target_.store(-1);
+      return;
     }
-    return any ? v : -1;
-  };
-  char b[3] = {big_[0] == '?' ? ' ' : big_[0], big_[1], big_[2]};
-  temp_.store(to_int(b, 3));
-  target_.store(to_int(small_, 3));
+    if (d == ' ')
+      continue;
+    v = v * 10 + (d - '0');
+    any = true;
+  }
+  this->target_.store(any ? v : -1);
+}
+
+// Takes a reading only when it is a complete number: the ones digit known, the tens a digit
+// or blank, the hundreds a digit or blank (and blank if the tens is).
+void UkuBridge::commit_temp_() {
+  const char hh = this->big_[0], t = this->big_[1], o = this->big_[2];
+  auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
+  if (!digit(o) || !(digit(t) || t == ' ') || !(digit(hh) || hh == ' ') || (t == ' ' && hh != ' '))
+    return;
+  int v = o - '0';
+  if (t != ' ')
+    v += 10 * (t - '0');
+  if (hh != ' ')
+    v += 100 * (hh - '0');
+  this->temp_.store(v);
+  this->temp_us_.store(esp_timer_get_time());
+}
+
+int UkuBridge::get_temp() const {
+  const int t = this->temp_.load();
+  if (t < 0 || esp_timer_get_time() - this->temp_us_.load() > TEMP_STALE_US)
+    return -1;
+  return t;
 }
 
 // ---------------------------------------------------------------- main loop side
@@ -635,7 +833,8 @@ void UkuBridge::loop() {
   uint32_t ms = millis();
   // current-temperature glyphs in order of first appearance (tens | ones), for the digit table
   const uint8_t big_total = this->big_seen_n_[0].load() + this->big_seen_n_[1].load() + this->big_seen_n_[2].load();
-  if (big_total != this->big_logged_ || (big_total && ms - this->last_big_log_ms_ > 300000)) {
+  this->log_dump_();
+  if (big_total != this->big_logged_) {
     this->big_logged_ = big_total;
     this->last_big_log_ms_ = ms;
     char line[200];
