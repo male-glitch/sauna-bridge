@@ -52,6 +52,19 @@ int main() {
     const bool holed = d == '0' || d == '4' || d == '6' || d == '8' || d == '9';
     expect(holed ? got == d : (got == '?' || got == d), "no table entry", g, got);
   }
+  // an open-topped 4 (no hole) must still read as 4, whichever of 3/4 the table says
+  {
+    GlyphMask m;
+    m.w = 23;
+    m.h = 34;
+    auto set = [&](int x, int y) { const int i = y * 23 + x; m.bits[i >> 3] |= (uint8_t) (1 << (i & 7)); };
+    for (int y = 0; y < 22; y++) for (int x = 3; x < 8; x++) set(x - y / 6, y);      // left diagonal, open top
+    for (int y = 19; y < 24; y++) for (int x = 1; x < 22; x++) set(x, y);            // crossbar
+    for (int y = 0; y < 34; y++) for (int x = 14; x < 20; x++) set(x, y);            // stem
+    const GlyphShape s = analyze_glyph(m);
+    const char a = decide_digit('4', s, NARROW), b = decide_digit('3', s, NARROW);
+    if (a != '4' || b != '4') { fails++; printf("FAIL open 4: %c %c (holes %u, bottom %.2f)\n", a, b, s.holes, s.bottom_width); }
+  }
   // blank glyph
   {
     GlyphMask m;

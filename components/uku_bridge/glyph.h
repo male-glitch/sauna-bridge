@@ -170,13 +170,15 @@ inline char decide_digit(char table, const GlyphShape &s, int narrow_px) {
   if (s.ink_width() <= narrow_px)
     return '1';
   switch (table) {
-    case '2':
     case '3':
+    case '4':
+      // the length table pairs 3 and 4 (order alone could not tell them apart). Without a hole
+      // it is a 3 (wide at the bottom) or an open-topped 4 (only the stem reaches the bottom).
+      return s.bottom_width >= 0.6f ? '3' : '4';
+    case '2':
     case '5':
     case '7':
       return table;
-    case '4':
-      return '3';  // the length table pairs 3 and 4; a 4 always has a hole
     default:
       return '?';
   }
