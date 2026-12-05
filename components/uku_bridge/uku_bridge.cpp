@@ -224,6 +224,7 @@ void UkuBridge::ctrl_send(const uint8_t *d, size_t n) {
 
 // ---------------------------------------------------------------- controller side
 void UkuBridge::feed_from_ctrl(const uint8_t *data, size_t len, int64_t now) {
+  st_ctrl_bytes_.fetch_add(len);
   if (cstate_ == CtrlState::HEADER && ctrl_.n && now - ctrl_.last_rx_us > STALE_PARTIAL_US) ctrl_.n = 0;
   // A payload streams without pauses. A pause in the middle means the controller gave up
   // on it: what follows is a new command, not more payload.
@@ -318,6 +319,7 @@ void UkuBridge::pump_status(int64_t now) {
   if (now - ctrl_.last_rx_us < CTRL_IDLE_US) return;  // controller still mid-sequence
   if (now - ctrl_tx_us_ < 300) return;
   ctrl_send(status_, 7);
+  st_status_fwd_.fetch_add(1);
   status_pending_ = false;
 }
 
@@ -791,11 +793,12 @@ std::string UkuBridge::get_unknown_glyph() {
 }
 
 std::string UkuBridge::get_stats() const {
-  char s[200];
+  char s[260];
   snprintf(s, sizeof(s),
-           "status=%u cmds=%u payloads=%u | knob echo ok=%u clipped=%u timeout=%u | knob ack ok=%u timeout=%u forced=%u | junk=%u "
+           "status=%u fwd=%u | uku bytes=%u cmds=%u payloads=%u | knob echo ok=%u clipped=%u timeout=%u | knob ack ok=%u timeout=%u forced=%u | junk=%u "
            "status_drop=%u abort=%u resets=%u",
-           (unsigned) frames_.load(), (unsigned) st_cmds_.load(), (unsigned) st_payloads_.load(),
+           (unsigned) frames_.load(), (unsigned) st_status_fwd_.load(), (unsigned) st_ctrl_bytes_.load(),
+           (unsigned) st_cmds_.load(), (unsigned) st_payloads_.load(),
            (unsigned) st_echo_ok_.load(), (unsigned) st_echo_clipped_.load(), (unsigned) st_echo_to_.load(), (unsigned) st_ack_ok_.load(),
            (unsigned) st_ack_to_.load(), (unsigned) st_ack_forced_.load(), (unsigned) st_panel_junk_.load(), (unsigned) st_status_drop_.load(),
            (unsigned) st_payload_abort_.load(), (unsigned) st_overflow_.load());
